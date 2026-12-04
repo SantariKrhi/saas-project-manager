@@ -1,24 +1,128 @@
-services:
-  mongo:
-    image: mongo:7
-    restart: unless-stopped
-    volumes:
-      - mongo-data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-      start_period: 10s
+# Cluster MongoDB shardé et répliqué :
+#
+#   navigateur -> app -> mongos -+-> rs-config : config1, config2, config3 (métadonnées du cluster)
+#                                +-> rs-shard1 : shard1-a, shard1-b, shard1-c
+#                                +-> rs-shard2 : shard2-a, shard2-b, shard2-c
+#
+# Deux réseaux : seul mongos est sur les deux, l'application ne peut donc pas contourner ce point d'entrée.
+# Le service init met le cluster en place (mongo/init-cluster.js), puis s'arrête et laisse démarrer l'application.
 
+x-mongo: &mongo
+  image: mongo:7
+  restart: unless-stopped
+  # MongoDB prend 15 s pour s'arrêter proprement, alors que Docker tue un conteneur au bout de 10 s par défaut.
+  stop_grace_period: 30s
+  networks: [cluster]
+
+# Contrôle léger (ouverture du port) : lancer mongosh toutes les 5 s sur 10 conteneurs serait coûteux.
+# L'état réel des Replica Sets est vérifié par le service init.
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 20s
+
+x-config: &config
+  <<: *mongo
+  # Sans limite, chaque mongod dimensionne son cache comme s'il était seul sur la machine.
+  command: mongod --configsvr --replSet rs-config --bind_ip_all --port 27019 --wiredTigerCacheSizeGB 0.25
+  healthcheck:
+    <<: *healthcheck
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/27019"]
+
+x-shard1: &shard1
+  <<: *mongo
+  command: mongod --shardsvr --replSet rs-shard1 --bind_ip_all --port 27018 --wiredTigerCacheSizeGB 0.25
+  healthcheck: &healthcheck-shard
+    <<: *healthcheck
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/27018"]
+
+x-shard2: &shard2
+  <<: *mongo
+  command: mongod --shardsvr --replSet rs-shard2 --bind_ip_all --port 27018 --wiredTigerCacheSizeGB 0.25
+  healthcheck: *healthcheck-shard
+
+services:
+  # --- Serveurs de configuration (un mongod --configsvr range ses données dans /data/configdb)
+  config1:
+    <<: *config
+    volumes: ["config1-data:/data/configdb"]
+  config2:
+    <<: *config
+    volumes: ["config2-data:/data/configdb"]
+  config3:
+    <<: *config
+    volumes: ["config3-data:/data/configdb"]
+
+  # --- Shard 1
+  shard1-a:
+    <<: *shard1
+    volumes: ["shard1-a-data:/data/db"]
+  shard1-b:
+    <<: *shard1
+    volumes: ["shard1-b-data:/data/db"]
+  shard1-c:
+    <<: *shard1
+    volumes: ["shard1-c-data:/data/db"]
+
+  # --- Shard 2
+  shard2-a:
+    <<: *shard2
+    volumes: ["shard2-a-data:/data/db"]
+  shard2-b:
+    <<: *shard2
+    volumes: ["shard2-b-data:/data/db"]
+  shard2-c:
+    <<: *shard2
+    volumes: ["shard2-c-data:/data/db"]
+
+  # --- Routeur : point d'entrée unique. Il n'ouvre son port qu'une fois rs-config initialisé par init.
+  mongos:
+    <<: *mongo
+    command: mongos --configdb rs-config/config1:27019,config2:27019,config3:27019 --bind_ip_all --port 27017
+    networks: [front, cluster]
+    depends_on: [config1, config2, config3]
+    # Scripts de démonstration : docker compose exec mongos mongosh --quiet demo-sharding.js
+    working_dir: /scripts
+    environment:
+      MONGO_DB: ${MONGO_DB:-saas}
+    volumes:
+      - ./mongo:/scripts:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/27017"]
+
+  # --- Initialisation automatique : relancée à chaque « up », sans effet si tout est déjà en place
+  init:
+    <<: *mongo
+    restart: "no"
+    command: mongosh --nodb --quiet /scripts/init-cluster.js
+    environment:
+      MONGO_DB: ${MONGO_DB:-saas}
+    volumes:
+      - ./mongo:/scripts:ro
+    depends_on:
+      config1: { condition: service_healthy }
+      config2: { condition: service_healthy }
+      config3: { condition: service_healthy }
+      shard1-a: { condition: service_healthy }
+      shard1-b: { condition: service_healthy }
+      shard1-c: { condition: service_healthy }
+      shard2-a: { condition: service_healthy }
+      shard2-b: { condition: service_healthy }
+      shard2-c: { condition: service_healthy }
+      mongos: { condition: service_started }
+
+  # --- Application : démarre seulement si l'initialisation a réussi
   app:
     build: ./app
     restart: unless-stopped
+    networks: [front]
     depends_on:
-      mongo:
-        condition: service_healthy
+      init: { condition: service_completed_successfully }
+      mongos: { condition: service_healthy }
     environment:
-      MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/saas}
+      MONGO_URI: ${MONGO_URI:-mongodb://mongos:27017/saas?w=majority}
       MONGO_DB: ${MONGO_DB:-saas}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
       ACTIVITY_TTL_DAYS: ${ACTIVITY_TTL_DAYS:-90}
@@ -26,5 +130,19 @@ services:
     ports:
       - "${APP_PORT:-3000}:3000"
 
+networks:
+  front:
+  # internal : aucun accès depuis l'extérieur ni vers Internet
+  cluster:
+    internal: true
+
 volumes:
-  mongo-data:
+  config1-data:
+  config2-data:
+  config3-data:
+  shard1-a-data:
+  shard1-b-data:
+  shard1-c-data:
+  shard2-a-data:
+  shard2-b-data:
+  shard2-c-data:

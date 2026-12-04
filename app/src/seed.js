@@ -1,8 +1,24 @@
-const { ObjectId } = require('mongodb');
+const { GridFSBucket, ObjectId } = require('mongodb');
 const { DAY_MS: DAY } = require('./lib/constants');
 const { hashPassword } = require('./lib/passwords');
 
 const DEMO_PASSWORD = 'demo1234';
+
+// 100 entreprises : avec deux seulement, il y a une chance sur deux qu'elles tombent sur le même shard.
+const COMPANIES = [['Acme', 'acme'], ['Globex', 'globex']];
+while (COMPANIES.length < 100) {
+  const number = String(COMPANIES.length + 1).padStart(3, '0');
+  COMPANIES.push([`Entreprise ${number}`, `entreprise-${number}`]);
+}
+
+// Identifiants fixes : un seed interrompu peut être relancé (ce qui existe déjà est ignoré), et chaque
+// installation a les mêmes données. Ils sont croissants, comme de vrais ObjectId :
+// date (4 octets), numéro de l'entreprise (4 octets), compteur dans l'entreprise (4 octets).
+const hex8 = (n) => n.toString(16).padStart(8, '0');
+function idGenerator(companyIndex) {
+  let counter = 0;
+  return () => new ObjectId(`6ad00000${hex8(companyIndex)}${hex8(counter++)}`);
+}
 
 // Dates relatives à aujourd'hui : le jeu de démo reste « vivant » (retards, échéances à venir, historique).
 const today = () => new Date(new Date().toDateString());
@@ -11,7 +27,6 @@ const dueIn = (n) => {
   const d = new Date(today().getTime() + n * DAY);
   return new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())); // échéance stockée à minuit UTC
 };
-const checklist = (items) => items.map(([text, done]) => ({ _id: new ObjectId(), text, done }));
 
 // [titre, statut, assigné, priorité, créée il y a N jours, terminée il y a N jours, échéance dans N jours, étiquettes, checklist]
 const DEMO_TASKS = [
@@ -37,73 +52,115 @@ const SITE_TASKS = [
   ['Mise en ligne', 'à faire', null, 'medium', 1, null, null, []],
 ];
 
-// Jeu de données de démo : 2 entreprises pour illustrer l'isolation.
-// Ne s'exécute que si la base est vide.
+// Construit tous les documents d'une entreprise, sans accès à la base.
+function buildCompany([name, slug], index, passwordHash) {
+  const newId = idGenerator(index);
+  const companyId = newId();
+  const company = { _id: companyId, name, slug, createdAt: daysAgo(45) };
+
+  const user = (first, last, email, role) => ({ _id: newId(), companyId, email: `${email}@${slug}.test`, passwordHash,
+    firstName: first, lastName: last, role, createdAt: daysAgo(45) });
+  const people = {
+    alice: user('Alice', name, 'admin', 'admin'),
+    bob: user('Bob', name, 'bob', 'member'),
+    chloe: user('Chloé', 'Martin', 'chloe', 'member'),
+  };
+  const users = Object.values(people);
+  const memberIds = users.map((u) => u._id);
+
+  const templates = [
+    { name: 'Site vitrine', description: 'Refonte du site de présentation',
+      columns: ['à faire', 'en cours', 'terminé'], tasks: SITE_TASKS, createdAt: daysAgo(31) },
+    { name: `Projet démo ${name}`, description: 'Outil de gestion de projet : développement de la V1',
+      columns: ['todo', 'doing', 'review', 'done'], tasks: DEMO_TASKS, createdAt: daysAgo(41) },
+  ];
+
+  const projects = [];
+  const tasks = [];
+  const activities = [];
+  for (const { tasks: taskList, ...template } of templates) {
+    const project = { _id: newId(), companyId, memberIds, ...template };
+    projects.push(project);
+    const log = (userId, type, data, at) =>
+      activities.push({ _id: newId(), companyId, projectId: project._id, userId, type, data, at });
+
+    const positions = {};
+    for (const [title, status, who, priority, created, completed, due, labels, items = []] of taskList) {
+      positions[status] = (positions[status] || 0) + 1024;
+      const task = {
+        _id: newId(), companyId, projectId: project._id, title, description: '', status, position: positions[status],
+        assigneeId: who ? people[who]._id : null, priority, dueDate: due == null ? null : dueIn(due), labels,
+        comments: [], checklist: items.map(([text, done]) => ({ _id: newId(), text, done })), attachments: [],
+        completedAt: completed == null ? null : daysAgo(completed), createdAt: daysAgo(created), updatedAt: daysAgo(completed ?? created),
+      };
+      tasks.push(task);
+      log(people.alice._id, 'task.created', { taskId: task._id, title, status: project.columns[0] }, task.createdAt);
+      if (completed != null) {
+        log(task.assigneeId || people.alice._id, 'task.moved',
+          { taskId: task._id, title, from: project.columns[project.columns.length - 2], to: status }, task.completedAt);
+      }
+    }
+  }
+
+  const login = tasks.find((t) => t.title === 'Développer la page de login');
+  login.description = 'Formulaire de connexion, gestion des erreurs et lien « nouvelle entreprise ».';
+  login.comments = [
+    { userId: people.bob._id, text: 'Je regarde la validation côté client.', at: daysAgo(3) },
+    { userId: people.alice._id, text: 'Pense aux messages d’erreur génériques (pas d’indice sur l’email).', at: daysAgo(2) },
+  ];
+  for (const c of login.comments) {
+    activities.push({ _id: newId(), companyId, projectId: login.projectId, userId: c.userId, type: 'comment.added',
+      data: { taskId: login._id, title: login.title }, at: c.at });
+  }
+
+  // Une pièce jointe par entreprise : les morceaux GridFS sont eux aussi répartis entre les shards.
+  const specs = tasks.find((t) => t.title === 'Préparer le cahier des charges');
+  const content = Buffer.from(`Cahier des charges du projet « Projet démo ${name} »\n`);
+  const attachment = { _id: newId(), name: 'cahier-des-charges.txt', size: content.length, contentType: 'text/plain',
+    uploadedBy: people.alice._id, at: daysAgo(39) };
+  specs.attachments.push(attachment);
+  activities.push({ _id: newId(), companyId, projectId: specs.projectId, userId: attachment.uploadedBy, type: 'attachment.added',
+    data: { taskId: specs._id, title: specs.title, name: attachment.name }, at: attachment.at });
+  const file = { _id: attachment._id, name: attachment.name, content, metadata: { companyId, projectId: specs.projectId,
+    taskId: specs._id, contentType: attachment.contentType, uploadedBy: attachment.uploadedBy } };
+
+  return { company, users, projects, tasks, activities, file };
+}
+
+// Insère les documents absents. Erreur 11000 : le document a déjà été inséré avant une interruption.
+async function insertMissing(collection, docs) {
+  try {
+    await collection.insertMany(docs, { ordered: false });
+  } catch (err) {
+    const errors = [].concat(err.writeErrors || []);
+    if (!errors.length || errors.some((e) => e.code !== 11000)) throw err;
+  }
+}
+
+// GridFS écrit les morceaux puis la fiche du fichier : sans fiche, l'envoi a été interrompu et on le recommence.
+async function uploadMissing(db, { _id, name, content, metadata }) {
+  if (await db.collection('attachments.files').findOne({ _id })) return;
+  await db.collection('attachments.chunks').deleteMany({ files_id: _id });
+  const bucket = new GridFSBucket(db, { bucketName: 'attachments' });
+  await new Promise((resolve, reject) => {
+    bucket.openUploadStreamWithId(_id, name, { metadata }).once('finish', resolve).once('error', reject).end(content);
+  });
+}
+
+// Jeu de données de démo. Les entreprises sont insérées EN DERNIER : dès qu'il en existe une, tout le reste est
+// en place. Une interruption avant cette étape laisse la collection vide, et le seed reprend au démarrage suivant.
 async function seed(db) {
   if ((await db.collection('companies').countDocuments()) > 0) return;
 
   const passwordHash = await hashPassword(DEMO_PASSWORD);
+  const data = COMPANIES.map((company, index) => buildCompany(company, index, passwordHash));
 
-  for (const [name, slug] of [['Acme', 'acme'], ['Globex', 'globex']]) {
-    const companyId = new ObjectId();
-    await db.collection('companies').insertOne({ _id: companyId, name, slug, createdAt: daysAgo(45) });
-
-    const user = (first, last, email, role) => ({ _id: new ObjectId(), companyId, email: `${email}@${slug}.test`, passwordHash,
-      firstName: first, lastName: last, role, createdAt: daysAgo(45) });
-    const people = {
-      alice: user('Alice', name, 'admin', 'admin'),
-      bob: user('Bob', name, 'bob', 'member'),
-      chloe: user('Chloé', 'Martin', 'chloe', 'member'),
-    };
-    await db.collection('users').insertMany(Object.values(people));
-    const memberIds = Object.values(people).map((u) => u._id);
-
-    const projects = [
-      { _id: new ObjectId(), name: 'Site vitrine', description: 'Refonte du site de présentation',
-        columns: ['à faire', 'en cours', 'terminé'], tasks: SITE_TASKS, createdAt: daysAgo(31) },
-      { _id: new ObjectId(), name: `Projet démo ${name}`, description: 'Outil de gestion de projet : développement de la V1',
-        columns: ['todo', 'doing', 'review', 'done'], tasks: DEMO_TASKS, createdAt: daysAgo(41) },
-    ];
-
-    for (const p of projects) {
-      await db.collection('projects').insertOne({ _id: p._id, companyId, name: p.name, description: p.description,
-        memberIds, columns: p.columns, createdAt: p.createdAt });
-
-      const positions = {};
-      const activities = [];
-      const tasks = p.tasks.map(([title, status, who, priority, created, completed, due, labels, items]) => {
-        positions[status] = (positions[status] || 0) + 1024;
-        const task = {
-          _id: new ObjectId(), companyId, projectId: p._id, title, description: '', status, position: positions[status],
-          assigneeId: who ? people[who]._id : null, priority, dueDate: due == null ? null : dueIn(due), labels,
-          comments: [], checklist: checklist(items || []), attachments: [],
-          completedAt: completed == null ? null : daysAgo(completed), createdAt: daysAgo(created), updatedAt: daysAgo(completed ?? created),
-        };
-        activities.push({ companyId, projectId: p._id, userId: people.alice._id, type: 'task.created',
-          data: { taskId: task._id, title, status: p.columns[0] }, at: task.createdAt });
-        if (completed != null) {
-          activities.push({ companyId, projectId: p._id, userId: task.assigneeId || people.alice._id, type: 'task.moved',
-            data: { taskId: task._id, title, from: p.columns[p.columns.length - 2], to: status }, at: task.completedAt });
-        }
-        return task;
-      });
-
-      const login = tasks.find((t) => t.title === 'Développer la page de login');
-      if (login) {
-        login.description = 'Formulaire de connexion, gestion des erreurs et lien « nouvelle entreprise ».';
-        login.comments = [
-          { userId: people.bob._id, text: 'Je regarde la validation côté client.', at: daysAgo(3) },
-          { userId: people.alice._id, text: 'Pense aux messages d’erreur génériques (pas d’indice sur l’email).', at: daysAgo(2) },
-        ];
-        login.comments.forEach((c) => activities.push({ companyId, projectId: p._id, userId: c.userId, type: 'comment.added',
-          data: { taskId: login._id, title: login.title }, at: c.at }));
-      }
-
-      await db.collection('tasks').insertMany(tasks);
-      await db.collection('activities').insertMany(activities);
-    }
+  for (const name of ['users', 'projects', 'tasks', 'activities']) {
+    await insertMissing(db.collection(name), data.flatMap((d) => d[name]));
   }
-  console.log(`Seed de démo inséré (mot de passe : ${DEMO_PASSWORD})`);
+  for (const { file } of data) await uploadMissing(db, file);
+  await insertMissing(db.collection('companies'), data.map((d) => d.company));
+  console.log(`Seed de démo inséré : ${data.length} entreprises (mot de passe : ${DEMO_PASSWORD})`);
 }
 
 module.exports = { seed };
