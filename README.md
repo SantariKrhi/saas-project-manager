@@ -107,14 +107,14 @@ Tests de l'API : isolation entre entreprises, droits, Kanban, cascades, checklis
 
 ## Documentation
 
-Les documents sont en PDF dans `docs/`. Les fichiers Word du même nom en sont les sources modifiables.
+Les documents sont en PDF dans `docs/partie-1/` et `docs/partie-2/`. Les fichiers Word du même nom en sont les sources modifiables.
 
 Partie I
 
-- [Spécification fonctionnelle](docs/spec-fonctionnelle.pdf) : rôles, besoins, fonctionnalités (obligatoires et additionnelles), règles de gestion, écrans, exigences non fonctionnelles
-- [Spécification technique](docs/spec-technique.pdf) : architecture, structures JSON, index, isolation, API, préparation à la réplication et au sharding, fonctionnalités avancées MongoDB
+- [Spécification fonctionnelle](docs/partie-1/spec-fonctionnelle.pdf) : rôles, besoins, fonctionnalités (obligatoires et additionnelles), règles de gestion, écrans, exigences non fonctionnelles
+- [Spécification technique](docs/partie-1/spec-technique.pdf) : architecture, structures JSON, index, isolation, API, préparation à la réplication et au sharding, fonctionnalités avancées MongoDB
 
 Partie II
 
-- [Spécification technique, partie II](docs/spec-technique-partie2.pdf) : architecture des serveurs, flux réseau, réplication, choix des clés de sharding, mise en place automatique, comportement en cas de panne
-- [Analyse des résultats, partie II](docs/analyse-resultats-partie2.pdf) : observations des tests de réplication, de sharding et de panne
+- [Spécification technique, partie II](docs/partie-2/spec-technique-partie2.pdf) : architecture des serveurs, flux réseau, réplication, choix des clés de sharding, mise en place automatique, comportement en cas de panne
+- [Analyse des résultats, partie II](docs/partie-2/analyse-resultats-partie2.pdf) : observations des tests de réplication, de sharding et de panne

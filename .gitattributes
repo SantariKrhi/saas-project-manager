@@ -5,4 +5,4 @@
 # Exclus des archives (git archive, « Download ZIP » de GitHub) : réglages git, et sources Word des specs (livrées en PDF)
 .gitignore export-ignore
 .gitattributes export-ignore
-docs/*.docx export-ignore
+docs/**/*.docx export-ignore
