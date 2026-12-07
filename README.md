@@ -1,5 +1,12 @@
 # SaaS Project Manager
 
+Ce dépôt contient les deux parties du TD, chacune sur sa branche.
+
+| Partie du TD | Branche |
+|---|---|
+| Partie I, application sur un serveur MongoDB seul | [`main`](https://github.com/SantariKrhi/saas-project-manager/tree/main) |
+| Partie II, même application sur un cluster MongoDB répliqué et shardé | [`partie-2`](https://github.com/SantariKrhi/saas-project-manager/tree/partie-2) |
+
 Outil de gestion de projet multi-entreprises (type Trello / ClickUp) basé sur MongoDB.
 
 Projet réalisé en binôme par Louka Carpentier et Elias Aïssou--Douspis - module R5.10 Nouveau paradigme de base de données.
